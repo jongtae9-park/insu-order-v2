@@ -698,6 +698,7 @@
         state.payPeriods = state.payPeriods.filter(p => PAY_PERIODS_SHORT.includes(p) || p === '일시납');
         if (!state.payPeriods.length) state.payPeriods = ['7년 납'];
       }
+      pruneInvalidAnnuityStartAges();
     }
 
     function hasDollarShortPaySelected() {
@@ -725,43 +726,123 @@
       return !onlyNonProt;
     }
 
-    function getAnnuityStartGuidance() {
-      const age = parseInt(state.customerAge, 10);
-      const hasValidAge = !isNaN(age) && age >= 0 && age <= 95;
+    function computeMinEligibleAnnuityAge() {
+      const raw = String(state.customerAge || '').trim();
+      const parsed = raw === '' ? NaN : parseInt(raw, 10);
+      const hasAge = !isNaN(parsed) && parsed >= 0 && parsed <= 95;
+      const age = hasAge ? parsed : null;
+
       const isDollarLump = state.activeModules.includes('dollar') && state.dollar.options.includes('달러 일시납 연금보험');
       const isDollarMonthly = state.activeModules.includes('dollar') && state.dollar.options.includes('달러 연금');
       const isVarAnnuity = state.activeModules.includes('annuity') && state.annuity.options.includes('변액');
 
+      // Map selected pay periods to numeric years
+      const payYears = state.payPeriods
+        .map(p => {
+          const m = String(p).match(/^(\d+)년/);
+          return m ? parseInt(m[1], 10) : null;
+        })
+        .filter(y => y !== null);
+
       if (isDollarLump) {
         const years = state.dollar.fixedTerm.startsWith('20') ? 20 : 10;
         const maxJoinAge = years === 20 ? 75 : 85;
-        if (hasValidAge) {
-          const minStart = Math.max(45, age + years);
-          const maxStart = age > (maxJoinAge - 5) ? 95 : 90;
-          const warn = age > maxJoinAge ? ` (참고: ${years}년형 가입나이 0~${maxJoinAge}세 초과)` : '';
-          return `만 ${age}세 기준 <strong>${years}년 이율확정형</strong>은 최소 <strong>${minStart}세 ~ ${maxStart}세</strong> 사이 연금 개시 가능합니다.${warn}`;
-        }
-        return `고객님 현재 나이로부터 <strong>${years}년 뒤</strong> (최소 45세 이상 ~ 90세, 고령 가입자 95세) 연금 개시가 가능합니다.`;
+        const maxEligible = (hasAge && age > (maxJoinAge - 5)) ? 95 : 90;
+        const minEligible = hasAge ? Math.max(45, age + years) : 45;
+        const warn = (hasAge && age > maxJoinAge) ? ` (참고: ${years}년형 가입나이 0~${maxJoinAge}세 초과)` : '';
+        const helperHtml = hasAge
+          ? `현재 나이 <strong>만 ${age}세</strong> · <strong>${years}년 이율확정형</strong> 기준 → 최소 <strong>${minEligible}세</strong>부터 개시 가능 (상한 ${maxEligible}세)${warn}`
+          : `<strong>AIA 달러로 받는 연금보험 III (${years}년 이율확정형)</strong>: 고객님 현재 나이로부터 <strong>${years}년 뒤</strong> (최소 45세 ~ 90세, 고령 가입자 95세) 개시 가능`;
+        return { hasAge, age, minEligible, maxEligible, minTotalYears: years, helperHtml };
       }
+
       if (isDollarMonthly) {
-        if (hasValidAge) {
-          const minStart = Math.max(45, age + 15);
-          const maxStart = age >= 76 ? 95 : 90;
-          const warn = age > 80 ? ' (참고: 가입나이 0~80세 초과)' : '';
-          return `만 ${age}세 기준 <strong>글로벌 파워 달러연금</strong>은 최소 <strong>${minStart}세 ~ ${maxStart}세</strong> 사이 연금 개시 가능합니다.${warn}`;
-        }
-        return `고객님 현재 나이로부터 <strong>15년 뒤</strong> (최소 45세 이상 ~ 90세, 76~80세 가입 시 95세) 연금 개시가 가능합니다.`;
+        const maxEligible = (hasAge && age >= 76) ? 95 : 90;
+        const minEligible = hasAge ? Math.max(45, age + 15) : 45;
+        const warn = (hasAge && age > 80) ? ' (참고: 가입나이 0~80세 초과)' : '';
+        const helperHtml = hasAge
+          ? `현재 나이 <strong>만 ${age}세</strong> · <strong>글로벌 파워 달러연금</strong>(최소기간 15년) 기준 → 최소 <strong>${minEligible}세</strong>부터 개시 가능 (상한 ${maxEligible}세)${warn}`
+          : `<strong>글로벌 파워 달러연금</strong>: 고객님 현재 나이로부터 <strong>15년 뒤</strong> (최소 45세 ~ 90세, 76~80세 가입 시 95세) 개시 가능`;
+        return { hasAge, age, minEligible, maxEligible, minTotalYears: 15, helperHtml };
       }
+
       if (isVarAnnuity) {
-        if (hasValidAge) {
-          return `만 ${age}세 기준 <strong>AIA Global Choice 변액연금</strong>은 <strong>5·10년납 → 최소 ${Math.max(45, age + 15)}세</strong>, 12년납 → ${Math.max(45, age + 17)}세, 15년납 → ${Math.max(45, age + 20)}세, 20년납 → ${Math.max(45, age + 25)}세 ~ 90세 개시 가능합니다. (연금개시시점 적립액 미보증)`;
+        // Exact Global Choice minimum total years: 5->15 (5+10), 10->15 (10+5), 12->17 (12+5), 15->20 (15+5), 20->25 (20+5)
+        const totalByTerm = { 5: 15, 10: 15, 12: 17, 15: 20, 20: 25 };
+        const matched = payYears.filter(y => totalByTerm[y] !== undefined);
+        const selectedTerm = matched.length ? Math.min(...matched) : (payYears.length ? Math.min(...payYears) : 5);
+        const minDefer = selectedTerm <= 5 ? 10 : 5;
+        const minTotalYears = totalByTerm[selectedTerm] !== undefined ? totalByTerm[selectedTerm] : (selectedTerm + minDefer);
+        const minEligible = hasAge ? Math.max(45, age + minTotalYears) : 45;
+        const maxEligible = 90;
+        const helperHtml = hasAge
+          ? `현재 나이 <strong>만 ${age}세</strong> · <strong>${selectedTerm}년납(최소거치 ${minDefer}년)</strong> 기준 → 최소 <strong>${minEligible}세</strong>부터 개시 가능 (Global Choice, 상한 90세 · 적립액 미보증)`
+          : `<strong>AIA Global Choice 변액연금</strong>: 5·10년납은 현재 나이 <strong>+15년</strong>, 12년납 <strong>+17년</strong>, 15년납 <strong>+20년</strong>, 20년납 <strong>+25년</strong> (최소 45세~90세) 개시 가능`;
+        return { hasAge, age, minEligible, maxEligible, minTotalYears, helperHtml };
+      }
+
+      const fallbackYears = payYears.length ? Math.min(...payYears) + 5 : 10;
+      const minEligible = hasAge ? Math.max(45, age + fallbackYears) : 45;
+      const maxEligible = 90;
+      const helperHtml = hasAge
+        ? `현재 나이 <strong>만 ${age}세</strong> · 납입·거치 최소 <strong>${fallbackYears}년</strong> 기준 → 최소 <strong>${minEligible}세</strong>부터 개시 가능 (상한 90세)`
+        : `고객님 현재 나이에 <strong>납입·거치기간</strong>을 더한 시점(최소 45세~90세)부터 연금이 개시됩니다. 위 나이를 입력하시면 불가한 나이를 자동 비활성화합니다.`;
+      return { hasAge, age, minEligible, maxEligible, minTotalYears: fallbackYears, helperHtml };
+    }
+
+    function getAnnuityStartGuidance() {
+      return computeMinEligibleAnnuityAge().helperHtml;
+    }
+
+    function isAnnuityAgeDisabled(label) {
+      const info = computeMinEligibleAnnuityAge();
+      const num = parseInt(String(label).match(/^(\d+)/)?.[1] || '0', 10);
+      if (!info.hasAge) return false;
+      return num <= info.age || num < info.minEligible || num > info.maxEligible;
+    }
+
+    function pruneInvalidAnnuityStartAges() {
+      const before = state.annuityStartAges.length;
+      state.annuityStartAges = state.annuityStartAges.filter(lbl => !isAnnuityAgeDisabled(lbl));
+      return before - state.annuityStartAges.length;
+    }
+
+    function updateAnnuityAgeUI() {
+      const info = computeMinEligibleAnnuityAge();
+      const ruleEl = document.getElementById('annuityRuleText');
+      if (ruleEl) ruleEl.innerHTML = info.helperHtml;
+
+      const removed = pruneInvalidAnnuityStartAges();
+      const badgeEl = document.getElementById('annuityCountBadge');
+      if (badgeEl) {
+        const annMissing = hasAnnuitySelected() && state.annuityStartAges.length === 0;
+        badgeEl.textContent = annMissing ? '개시 나이를 선택해 주세요!' : `${state.annuityStartAges.length}개 선택됨`;
+        badgeEl.className = `text-[11px] font-extrabold px-2 py-0.5 rounded-full ${annMissing ? 'bg-violet-200 text-violet-900' : 'bg-emerald-100 text-emerald-700'}`;
+      }
+
+      document.querySelectorAll('[data-annuity-age]').forEach(btn => {
+        const lbl = btn.getAttribute('data-annuity-age');
+        const disabled = isAnnuityAgeDisabled(lbl);
+        const active = !disabled && state.annuityStartAges.includes(lbl);
+        btn.disabled = disabled;
+        btn.title = disabled ? `최소 ${info.minEligible}세 이상부터 선택 가능합니다.` : '';
+        if (disabled) {
+          btn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition opacity-40 cursor-not-allowed bg-slate-100 text-slate-400 border-slate-200 line-through';
+        } else if (active) {
+          btn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition bg-violet-700 text-white border-violet-700 shadow-sm';
+        } else {
+          btn.className = 'px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition bg-white text-slate-700 border-slate-200 hover:border-violet-400';
         }
-        return `<strong>AIA Global Choice 변액연금</strong>은 현재 나이로부터 <strong>5·10년납 15년 뒤</strong>(5년납+10년거치 / 10년납+5년거치), 12년납 17년 뒤, 15년납 20년 뒤, 20년납 25년 뒤(최소 45세~90세)부터 개시 가능합니다.`;
+      });
+
+      if (removed > 0) {
+        showToast(`현재 나이·납입기간 기준 개시 불가 나이 ${removed}개가 자동 해제되었습니다.`);
       }
-      if (hasValidAge) {
-        return `만 ${age}세 기준 선택하신 납입·거치 조건에 따라 <strong>45세 ~ 90세</strong> 범위 내 연금 개시 시점을 안내해 드립니다.`;
-      }
-      return `고객님 현재 나이에 <strong>납입·거치기간</strong>을 더한 시점부터 연금이 개시됩니다. 위 나이를 입력하시면 예상 개시 나이를 바로 계산해 드려요.`;
+    }
+
+    function updateCustomerAge(val) {
+      state.customerAge = val;
+      updateAnnuityAgeUI();
     }
 
     // =========================================================================
@@ -840,10 +921,15 @@
     }
 
     function stopTTS() {
+      state.isTTSSpeaking = false;
       if ('speechSynthesis' in window) {
         try { window.speechSynthesis.cancel(); } catch (e) {}
       }
     }
+    window.addEventListener('beforeunload', stopTTS);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopTTS();
+    });
 
     function replayCurrentTTS() {
       if (state.currentTTSText) {
@@ -972,6 +1058,8 @@
     // MODE TOGGLE
     // =========================================================================
     function setMode(mode) {
+      stopTTS();
+      hideInfo(false);
       state.mode = mode;
       const kioskBtn = document.getElementById('modeKioskBtn');
       const advisorBtn = document.getElementById('modeAdvisorBtn');
@@ -1012,6 +1100,7 @@
     // NAVIGATION
     // =========================================================================
     function goToStep(target) {
+      stopTTS();
       hideInfo(false);
       state.orderCompleted = false;
       state.urgentPayWarn = false;
@@ -1023,6 +1112,8 @@
     }
 
     function resetToStart() {
+      stopTTS();
+      hideInfo(false);
       const keepAdvisorName = state.advisorName;
       const keepAdvisorEmail = state.advisorEmail;
       const keepTTS = state.ttsEnabled;
@@ -1536,6 +1627,7 @@
       if (idx >= 0) state.annuity.options.splice(idx, 1);
       else state.annuity.options.push(id);
       state.annuity.touched = true;
+      pruneInvalidAnnuityStartAges();
       render();
     }
 
@@ -1652,6 +1744,7 @@
       if (idx >= 0) state.dollar.options.splice(idx, 1);
       else state.dollar.options.push(id);
       state.dollar.touched = true;
+      pruneInvalidAnnuityStartAges();
       const isLump = state.dollar.options.includes('달러 일시납 연금보험');
       if (isLump) {
         if (state.dollar.targetAmount < 5000000) state.dollar.targetAmount = 30000000;
@@ -1808,13 +1901,13 @@
             <div class="p-4 sm:p-5 rounded-2xl border border-emerald-200 bg-emerald-50/40">
               <div class="flex items-center justify-between gap-2 mb-2.5">
                 <span class="text-sm font-extrabold text-slate-800">🌱 희망 적정 예산</span>
-                <span class="text-lg sm:text-xl font-extrabold text-emerald-700">${formatExactWon(state.budgetTarget)}</span>
+                <span id="budgetTargetLabel" class="text-lg sm:text-xl font-extrabold text-emerald-700">${formatExactWon(state.budgetTarget)}</span>
               </div>
-              <input type="range" min="10000" max="500000" step="10000" value="${state.budgetTarget}" style="--pct:${pctTarget}%"
-                class="kiosk-slider" oninput="updateBudget('target', this.value)" />
+              <input id="budgetTargetSlider" type="range" min="10000" max="500000" step="10000" value="${state.budgetTarget}" style="--pct:${pctTarget}%"
+                class="kiosk-slider" oninput="updateBudget('target', this.value, true)" onchange="updateBudget('target', this.value, false)" />
               <div class="flex flex-wrap gap-1.5 mt-3">
                 ${[50000, 100000, 150000, 200000, 300000].map(v => `
-                  <button type="button" onclick="updateBudget('target', ${v})"
+                  <button type="button" data-budget-target="${v}" onclick="updateBudget('target', ${v}, false)"
                     class="px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${state.budgetTarget === v ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-600 border-slate-200'}">${v/10000}만 원</button>`).join('')}
               </div>
             </div>
@@ -1822,16 +1915,16 @@
             <div class="p-4 sm:p-5 rounded-2xl border border-amber-200 bg-amber-50/40">
               <div class="flex items-center justify-between gap-2 mb-2.5">
                 <span class="text-sm font-extrabold text-slate-800">🔥 허용 최대 예산</span>
-                <span class="text-lg sm:text-xl font-extrabold text-amber-700">${formatExactWon(state.budgetMax)}</span>
+                <span id="budgetMaxLabel" class="text-lg sm:text-xl font-extrabold text-amber-700">${formatExactWon(state.budgetMax)}</span>
               </div>
-              <input type="range" min="10000" max="1000000" step="10000" value="${state.budgetMax}" style="--pct:${pctMax}%"
-                class="kiosk-slider amber" oninput="updateBudget('max', this.value)" />
-              <div class="mt-2 flex items-center justify-between gap-2 text-[11px] ${state.budgetClampHint ? 'text-rose-600 font-extrabold' : 'text-slate-500 font-medium'}">
+              <input id="budgetMaxSlider" type="range" min="10000" max="1000000" step="10000" value="${state.budgetMax}" style="--pct:${pctMax}%"
+                class="kiosk-slider amber" oninput="updateBudget('max', this.value, true)" onchange="updateBudget('max', this.value, false)" />
+              <div id="budgetClampMsg" class="mt-2 flex items-center justify-between gap-2 text-[11px] ${state.budgetClampHint ? 'text-rose-600 font-extrabold' : 'text-slate-500 font-medium'}">
                 <span>최대 한도는 희망 예산(${formatExactWon(state.budgetTarget)}) 이상으로 자동 연동됩니다.</span>
               </div>
               <div class="flex flex-wrap gap-1.5 mt-2.5">
                 ${[100000, 150000, 200000, 300000, 500000].map(v => `
-                  <button type="button" onclick="updateBudget('max', ${v})"
+                  <button type="button" data-budget-max="${v}" onclick="updateBudget('max', ${v}, false)"
                     class="px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${state.budgetMax === v ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-slate-600 border-slate-200'}">${v/10000}만 원</button>`).join('')}
               </div>
             </div>
@@ -1863,25 +1956,29 @@
                 <span class="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
                   연금 개시 시점 (중복 선택) ${infoBtnHTML('term_annuity_start')}
                 </span>
-                <span class="text-[11px] font-extrabold px-2 py-0.5 rounded-full ${annMissing ? 'bg-violet-200 text-violet-900' : 'bg-emerald-100 text-emerald-700'}">
+                <span id="annuityCountBadge" class="text-[11px] font-extrabold px-2 py-0.5 rounded-full ${annMissing ? 'bg-violet-200 text-violet-900' : 'bg-emerald-100 text-emerald-700'}">
                   ${annMissing ? '개시 나이를 선택해 주세요!' : `${state.annuityStartAges.length}개 선택됨`}
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2 mb-2.5 p-2.5 rounded-xl bg-white border border-violet-200">
                 <label class="text-xs font-bold text-slate-700" for="quickAgeInput">현재 나이 (선택):</label>
                 <input id="quickAgeInput" type="number" min="0" max="95" value="${escapeHtml(state.customerAge)}"
-                  oninput="state.customerAge=this.value;const g=document.getElementById('annuityRuleText');if(g)g.innerHTML=getAnnuityStartGuidance();"
-                  placeholder="예: 48" class="w-20 px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-bold text-center focus:outline-none focus:ring-2 focus:ring-violet-500" />
-                <span class="text-[11px] text-slate-500">세 입력 시 개시 가능 나이를 바로 계산합니다</span>
+                  oninput="updateCustomerAge(this.value)" onchange="updateCustomerAge(this.value)"
+                  placeholder="예: 50" class="w-20 px-2.5 py-1 rounded-lg border border-slate-300 text-xs font-bold text-center focus:outline-none focus:ring-2 focus:ring-violet-500" />
+                <span class="text-[11px] text-slate-500">세 입력 시 불가한 개시 나이는 자동 비활성화됩니다</span>
               </div>
               <div id="annuityRuleText" class="text-xs text-violet-900 bg-violet-100/70 rounded-lg px-3 py-2 mb-3 leading-relaxed">
                 ${getAnnuityStartGuidance()}
               </div>
               <div class="flex flex-wrap gap-2">
                 ${ANNUITY_START_AGES.map(age => {
-                  const active = state.annuityStartAges.includes(age);
-                  return `<button type="button" onclick="toggleArr('annuityStartAges', '${age}')"
-                    class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition ${active ? 'bg-violet-700 text-white border-violet-700 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:border-violet-400'}">${age}</button>`;
+                  const disabled = isAnnuityAgeDisabled(age);
+                  const active = !disabled && state.annuityStartAges.includes(age);
+                  const cls = disabled
+                    ? 'opacity-40 cursor-not-allowed bg-slate-100 text-slate-400 border-slate-200 line-through'
+                    : (active ? 'bg-violet-700 text-white border-violet-700 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:border-violet-400');
+                  return `<button type="button" data-annuity-age="${age}" ${disabled ? 'disabled' : ''} onclick="toggleArr('annuityStartAges', '${age}')"
+                    class="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-bold border-2 transition ${cls}">${age}</button>`;
                 }).join('')}
               </div>
             </div>
@@ -1916,35 +2013,83 @@
       `;
     }
 
-    function updateBudget(type, val) {
+    function syncBudgetDOM() {
+      const tSlider = document.getElementById('budgetTargetSlider');
+      const mSlider = document.getElementById('budgetMaxSlider');
+      const tLabel = document.getElementById('budgetTargetLabel');
+      const mLabel = document.getElementById('budgetMaxLabel');
+      const msgEl = document.getElementById('budgetClampMsg');
+
+      const pctTarget = Math.round(((state.budgetTarget - 10000) / (500000 - 10000)) * 100);
+      const pctMax = Math.round(((state.budgetMax - 10000) / (1000000 - 10000)) * 100);
+
+      if (tSlider) {
+        tSlider.value = String(state.budgetTarget);
+        tSlider.style.setProperty('--pct', pctTarget + '%');
+      }
+      if (mSlider) {
+        mSlider.value = String(state.budgetMax);
+        mSlider.style.setProperty('--pct', pctMax + '%');
+      }
+      if (tLabel) tLabel.textContent = formatExactWon(state.budgetTarget);
+      if (mLabel) mLabel.textContent = formatExactWon(state.budgetMax);
+      if (msgEl) {
+        msgEl.className = `mt-2 flex items-center justify-between gap-2 text-[11px] ${state.budgetClampHint ? 'text-rose-600 font-extrabold' : 'text-slate-500 font-medium'}`;
+        msgEl.innerHTML = `<span>최대 한도는 희망 예산(${formatExactWon(state.budgetTarget)}) 이상으로 자동 연동됩니다.</span>`;
+      }
+      document.querySelectorAll('[data-budget-target]').forEach(b => {
+        const v = Number(b.getAttribute('data-budget-target'));
+        b.className = `px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${state.budgetTarget === v ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-600 border-slate-200'}`;
+      });
+      document.querySelectorAll('[data-budget-max]').forEach(b => {
+        const v = Number(b.getAttribute('data-budget-max'));
+        b.className = `px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${state.budgetMax === v ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-slate-600 border-slate-200'}`;
+      });
+    }
+
+    function updateBudget(type, val, inPlace) {
       const n = Number(val);
+      if (isNaN(n)) return;
       if (type === 'target') {
-        state.budgetTarget = n;
-        if (state.budgetMax < n) {
-          state.budgetMax = n;
+        state.budgetTarget = Math.max(10000, Math.min(500000, n));
+        if (state.budgetMax < state.budgetTarget) {
+          state.budgetMax = state.budgetTarget;
           state.budgetClampHint = true;
         } else {
           state.budgetClampHint = false;
         }
       } else {
+        const clampedMax = Math.max(state.budgetTarget, Math.min(1000000, n));
         if (n < state.budgetTarget) {
-          state.budgetMax = state.budgetTarget;
+          state.budgetMax = clampedMax;
           state.budgetClampHint = true;
-          showToast('허용 최대 예산은 희망 적정 예산 이상으로 자동 유지됩니다.');
+          if (!inPlace) showToast('허용 최대 예산은 희망 적정 예산 이상으로 자동 유지됩니다.');
         } else {
-          state.budgetMax = n;
+          state.budgetMax = clampedMax;
           state.budgetClampHint = false;
         }
       }
-      render();
+      // Guarantee invariant strictly
+      if (state.budgetMax < state.budgetTarget) {
+        state.budgetMax = state.budgetTarget;
+      }
+      if (inPlace) syncBudgetDOM();
+      else render();
     }
 
     function toggleArr(field, val) {
+      if (field === 'annuityStartAges' && isAnnuityAgeDisabled(val)) {
+        const info = computeMinEligibleAnnuityAge();
+        return showToast(`현재 나이·납입기간 기준 최소 ${info.minEligible}세부터 선택 가능합니다.`);
+      }
       const arr = state[field];
       const idx = arr.indexOf(val);
       if (idx >= 0) arr.splice(idx, 1);
       else arr.push(val);
-      if (field === 'payPeriods') state.urgentPayWarn = false;
+      if (field === 'payPeriods') {
+        state.urgentPayWarn = false;
+        pruneInvalidAnnuityStartAges();
+      }
       if (field === 'maturityAges') state.urgentMaturityWarn = false;
       if (field === 'annuityStartAges') state.urgentAnnuityWarn = false;
       render();
